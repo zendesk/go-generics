@@ -81,6 +81,12 @@ func (c *RedisCache[K, V]) Delete(key K, opts ...OperationOption) error {
 	return c.client.Del(c.ctx, buildKey(key, c.cfg.keyPrefix, opts...)).Err()
 }
 
+// StorageKey returns the Redis key that key is stored under for an operation
+// given opts: <backend-prefix><operation-prefix><hash(key)>.
+func (c *RedisCache[K, V]) StorageKey(key K, opts ...OperationOption) string {
+	return buildKey(key, c.cfg.keyPrefix, opts...)
+}
+
 func (c *RedisCache[K, V]) Purge() error {
 	return c.client.FlushDB(c.ctx).Err()
 }

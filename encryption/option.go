@@ -7,6 +7,10 @@ type options struct {
 	allowLegacyParameters bool
 	legacyNonce           []byte
 	legacyDecryptNonce    []byte
+	unversionedKeyID      *byte
+	// plaintextDecoder holds a func([]byte) (T, error); the constructor
+	// checks T against its own.
+	plaintextDecoder any
 }
 
 func resolveOptions(opts ...Option) options {
@@ -60,8 +64,50 @@ func WithLegacyNonce(nonce []byte) Option {
 //
 // All readers must support the new format before enabling new writes; older
 // versions of go-generics cannot decrypt ciphertext written in this mode.
+//
+// On NewWithKeyring it needs WithUnversionedKeyID, which names the key the
+// fixed-nonce data was written under.
 func WithLegacyDecryptNonce(nonce []byte) Option {
 	return func(o *options) {
 		o.legacyDecryptNonce = nonce
+	}
+}
+
+// WithUnversionedKeyID lets a keyring (NewWithKey, NewWithKeyring) also open
+// values in the unversioned format, [nonce|ciphertext|tag], that New and
+// NewWithPassword write, using the key listed under id. New values are always
+// sealed in the versioned envelope.
+//
+// This is the migration path from NewWithPassword to a keyring: derive the
+// existing key with DeriveKey, list it under its own ID, and pass that ID
+// here. Unversioned values carry no associated data, so they open whatever
+// associated data the caller passes; they become bound once rewritten.
+// Remove the option once no unversioned value remains. It cannot be combined
+// with WithPlaintextFallback, and NewWithKeyring fails if id is not listed.
+func WithUnversionedKeyID(id byte) Option {
+	return func(o *options) {
+		o.unversionedKeyID = &id
+	}
+}
+
+// WithPlaintextFallback lets a keyring (NewWithKey, NewWithKeyring) read a
+// value that was stored without encryption, by passing it to decode, instead
+// of failing. It is for migrating a store whose existing values are
+// plaintext: writes are sealed, and plaintext values still read until they
+// are rewritten or expire. Remove the option afterwards so that a plaintext
+// value is refused.
+//
+// A value is treated as plaintext only if its first byte is not 0x00, the
+// first byte of every envelope; a value that starts with 0x00 but is not a
+// valid envelope is an error, never plaintext. decode must therefore be for
+// an encoding that never starts with 0x00, such as JSON or text. Use
+// IsEnvelope to tell which values still need sealing.
+//
+// T must be the type the EncryptorDecryptor is constructed for. The option
+// cannot be combined with WithUnversionedKeyID, whose values start with
+// random bytes, and New and NewWithPassword refuse it for the same reason.
+func WithPlaintextFallback[T any](decode func([]byte) (T, error)) Option {
+	return func(o *options) {
+		o.plaintextDecoder = decode
 	}
 }

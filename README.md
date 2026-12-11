@@ -469,6 +469,58 @@ redisCache.Set("user-123", Person{Name: "James"}, cache.WithKeyPrefix("tenant-a:
 // Redis key: service-name:tenant-a:<hash("user-123")>
 ```
 
+### Encrypted cache
+
+`EncryptedCache` encrypts values before they reach its backend. Which
+constructor you use decides whether stored values outlive the process:
+
+| Constructor | Key | Readable after a restart / by other replicas | Values bound to their storage key |
+|---|---|---|---|
+| `NewEncryptedCache`, `NewEncryptedCacheWithIterations` | random 2048-byte password per instance | no | no |
+| `NewEncryptedCacheWithPassword` | password + salt + iterations (PBKDF2) | yes, if every replica uses the same three | no |
+| `NewEncryptedCacheWithKey`, `NewEncryptedCacheWithKeyring` | raw 32-byte key(s) | yes | yes |
+
+`NewEncryptedCache` draws a fresh random password every time it is called, so
+a value written to Redis by one pod cannot be read by another pod, or by the
+same pod after a restart. Use it only for caches that live in one process.
+For a shared or persistent backend, use a key from your secret store:
+
+```go
+// key is 32 random bytes from your secret store, the same on every replica.
+c, err := cache.NewEncryptedCacheWithKey[string, Session](redisCache, key)
+```
+
+The key and keyring constructors write the versioned envelope described under
+[Keys, rotation and associated data](#keys-rotation-and-associated-data), and
+bind each value to the key it is stored under (the backend's `StorageKey`,
+backend and operation prefixes included). Bytes copied from one key to
+another fail to decrypt with `encryption.ErrAuthenticationFailed` instead of
+being returned as the other key's value. Because the backend prefix is part
+of the binding, changing it makes existing values unreadable; pass
+`cache.WithAssociatedDataFunc` to bind to something else.
+
+Rotate keys with `NewEncryptedCacheWithKeyring`:
+
+```go
+c, err := cache.NewEncryptedCacheWithKeyring[string, Session](redisCache, encryption.Keyring{
+    Active: 2,                                     // new values are sealed under key 2
+    Keys:   map[byte][]byte{1: oldKey, 2: newKey}, // values under key 1 still read
+})
+```
+
+To start encrypting a cache whose existing values are plaintext JSON, read
+them through `encryption.WithPlaintextFallback` until they have expired or
+been rewritten:
+
+```go
+c, err := cache.NewEncryptedCacheWithKey[string, Session](redisCache, key,
+    cache.WithEncryptionOptions[string, Session](encryption.WithPlaintextFallback(
+        func(b []byte) (Session, error) {
+            var s Session
+            return s, json.Unmarshal(b, &s)
+        })))
+```
+
 ## Concurrency
 
 The `concurrency` package provides a generic distributed locking implementation with support for various backends, including: in-memory, or redis. You may also supply your own backend by implementing the `LockBackend` interface.
@@ -815,55 +867,160 @@ gorilla, err := NewSerializer[T]().FromDynamicType(input).ToDynamicType(serializ
 ## Encryption
 
 ### Features 
-- Encrypt / decrypt generic types using AES-256 encryption.
+- Encrypt / decrypt generic types using AES-256-GCM (stdlib `crypto/aes` and
+  `cipher.NewGCM`), with a fresh random nonce for every value.
+- Raw 32-byte keys (`NewWithKey`), or keys derived from a password with PBKDF2
+  (`NewWithPassword`).
+- Key rotation with a keyring: values carry a key ID, open under any listed
+  key, and new values are sealed under the active one.
+- Associated data: bind a ciphertext to its context (for example its storage
+  key) so that bytes moved elsewhere fail to decrypt.
+- Opt-in migration paths for values written by older releases or stored
+  unencrypted.
 
 ### Future enhancements
 - Support for supplying your own custom encryption backend.
 
+### Choosing a constructor
+
+| Constructor | Key | Survives restarts / shared across replicas | Format |
+|---|---|---|---|
+| `New` | random 2048-byte password per instance | **no** | unversioned |
+| `NewWithPassword` | password + salt + iterations (PBKDF2) | yes, if all three match everywhere | unversioned |
+| `NewWithKey` | one raw 32-byte key | yes | versioned envelope |
+| `NewWithKeyring` | raw 32-byte keys by key ID | yes | versioned envelope |
+
+`New` draws a random password when it is called and never exposes it, so its
+ciphertext can only be decrypted by the same instance: not after a restart,
+and not by another replica. Use it only for data that lives no longer than the
+process. For anything persisted or shared, use `NewWithKey` / `NewWithKeyring`
+with a key from your secret store, or `NewWithPassword` when the secret is a
+password. PBKDF2 adds nothing to a key that is already 32 random bytes, and
+skipping it leaves no salt or iteration count to keep identical on every
+replica.
+
 ### Example
 
-Encrypt with your own password + nonce.
+Encrypt with a raw key. If you are persisting the encrypted data, use this approach.
 ```go
     type Foo struct {
         Name string
         Age int
     }
 
-    // Encrypt / decrypt transparently with a provided password / nonce. If you are persisting the encrypted data, use this approach.
-    ed, err := NewWithPasswordNonce[Foo]([]byte("password"), []byte("my-nonce-123"), []byte("salt"), 9000)
+    // key is 32 random bytes (encryption.KeyLength), e.g. from your secret store.
+    ed, err := encryption.NewWithKey[Foo](key)
     if err != nil {
         return err
     }
 
-    encryptedBytes, err := ed.Encrypt(tt.input)
+    encryptedBytes, err := ed.Encrypt(foo)
     if err != nil {
         return err
     }
-        
+
     decrypted, err := ed.Decrypt(encryptedBytes)
     if err != nil {
-		return err
+        return err
     }
 ```
 
-Encrypt with an auto-generated secure password + nonce. 
+Encrypt with your own password. The same password, salt and iteration count are needed to decrypt.
 ```go
-	// A secure password will be generated, do not use this constructor if you intend to persist the encrypted data.
-    ed, err := encryption.New[Foo]([]byte("mySalt"), tt.iterations)
+    ed, err := encryption.NewWithPassword[Foo]([]byte("password"), salt, encryption.MinIterations)
+```
+
+Encrypt with an auto-generated secure password.
+```go
+    // A random password is generated per instance: do not use this constructor if you intend to
+    // persist the encrypted data or read it from another process.
+    ed, err := encryption.New[Foo](salt, encryption.MinIterations)
     if err != nil {
         return err
     }
 
-    encryptedBytes, err := ed.Encrypt(tt.input)
+    encryptedBytes, err := ed.Encrypt(foo)
     if err != nil {
         return err
     }
-        
+
     decryptedFoo, err := ed.Decrypt(encryptedBytes)
     if err != nil {
-		return err
+        return err
     }
 ```
+
+### Keys, rotation and associated data
+
+`NewWithKey` and `NewWithKeyring` write a versioned envelope:
+
+```
+0x00 'G' version(1) keyID(1) | nonce(12) | AES-256-GCM ciphertext+tag
+```
+
+The 4-byte header and the caller's associated data are the GCM additional
+data, so the version and key ID cannot be changed, and the value cannot be
+presented under other associated data, without failing authentication.
+`NewWithKey(key)` is a keyring holding `key` as the active key under
+`encryption.DefaultKeyID` (1).
+
+```go
+ed, err := encryption.NewWithKeyring[Token](encryption.Keyring{
+    Active: 2,
+    Keys:   map[byte][]byte{1: oldKey, 2: newKey},
+})
+
+// Bind the ciphertext to where it is stored.
+sealed, err := ed.EncryptWithAssociatedData(token, []byte(storageKey))
+token, err = ed.DecryptWithAssociatedData(sealed, []byte(storageKey))
+```
+
+Refusals are distinct errors: `ErrAuthenticationFailed` (tampered, wrong key
+material, or other associated data, such as a value moved to another key),
+`ErrUnknownKeyID` (the key is not in the keyring), `ErrUnsupportedVersion`,
+`ErrMalformedCiphertext` (not an envelope) and `ErrCiphertextTooShort`.
+
+To rotate keys, change the keyring in steps and roll each out to every
+reader before the next:
+
+1. Add the new key, keeping the old one active.
+2. Make the new key active. New values are sealed under it; old values still open.
+3. Remove the old key once every value sealed under it has expired or been rewritten.
+
+A keyring with `Active: 0` is open-only: it decrypts but `Encrypt` returns
+`ErrNoActiveKey`. Roll one out first when readers must know a key before any
+process writes with it.
+
+The unversioned format written by `New` and `NewWithPassword` has no version
+marker, so it cannot carry associated data: `EncryptWithAssociatedData` and
+`DecryptWithAssociatedData` with non-empty associated data return
+`ErrAssociatedDataUnsupported` there.
+
+#### Migrating to a keyring
+
+From `NewWithPassword`: derive the existing key with `DeriveKey`, list it
+under its own key ID, and pass `WithUnversionedKeyID` so existing values keep
+reading while new values are sealed in the envelope. Add
+`WithLegacyDecryptNonce` to also read the pre-#18 fixed-nonce format.
+Unversioned values carry no associated data, so they are not bound until
+rewritten; drop the option once none remain.
+
+```go
+oldKey, err := encryption.DeriveKey(password, salt, iterations)
+ed, err := encryption.NewWithKeyring[Foo](
+    encryption.Keyring{Active: 2, Keys: map[byte][]byte{1: oldKey, 2: newKey}},
+    encryption.WithUnversionedKeyID(1),
+)
+```
+
+From plaintext: `WithPlaintextFallback(decode)` reads a value that was never
+encrypted by passing it to `decode`, instead of failing. A value is plaintext
+only if its first byte is not `0x00` (every envelope starts with `0x00`; JSON
+and text never do), and a value that starts with `0x00` but is not a valid
+envelope is an error, never plaintext. `encryption.IsEnvelope` tells which
+values still need sealing. It cannot be combined with `WithUnversionedKeyID`,
+whose values start with random bytes. Remove the option after the migration
+so that plaintext is refused.
 
 ### Validation and legacy parameters
 

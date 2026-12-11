@@ -9,6 +9,7 @@ type cacheBackendCfg[K comparable, V any] struct {
 	ignoreCacheSetErrors bool
 	encryptionOpts       []encryption.Option
 	keyPrefix            string
+	associatedDataFunc   func(storageKey string) []byte
 }
 
 type CacheBackendOption[K comparable, V any] func(cfg cacheBackendCfg[K, V]) cacheBackendCfg[K, V]
@@ -56,6 +57,24 @@ func IgnoreCacheSetErrors[K comparable, V any]() CacheBackendOption[K, V] {
 func WithEncryptionOptions[K comparable, V any](opts ...encryption.Option) CacheBackendOption[K, V] {
 	return func(cfg cacheBackendCfg[K, V]) cacheBackendCfg[K, V] {
 		cfg.encryptionOpts = append(cfg.encryptionOpts, opts...)
+		return cfg
+	}
+}
+
+// WithAssociatedDataFunc replaces what an EncryptedCache built with
+// NewEncryptedCacheWithKey or NewEncryptedCacheWithKeyring binds each value
+// to. By default a value is bound to its storage key; with this option it is
+// bound to fn(storageKey). Use it to add context to the binding, or to bind
+// to less than the full storage key (for example without a backend prefix
+// that may change). Values only decrypt when fn returns the same bytes for
+// the key they were written under, so fn must be deterministic.
+//
+// The unversioned-format constructors (NewEncryptedCache,
+// NewEncryptedCacheWithIterations, NewEncryptedCacheWithPassword) cannot bind
+// values and refuse this option. It has no effect on non-encrypted caches.
+func WithAssociatedDataFunc[K comparable, V any](fn func(storageKey string) []byte) CacheBackendOption[K, V] {
+	return func(cfg cacheBackendCfg[K, V]) cacheBackendCfg[K, V] {
+		cfg.associatedDataFunc = fn
 		return cfg
 	}
 }

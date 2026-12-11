@@ -19,6 +19,17 @@ type CacheBackendAdapter[K comparable, V any] interface {
 	GetOrSet(key K, orSet func() (V, error), opts ...OperationOption) (val V, wasFoundInCache bool, err error)
 }
 
+// StorageKeyer is implemented by backends that can report the key a value is
+// stored under. RedisCache and InMemoryCache implement it. An EncryptedCache
+// built with a raw key or keyring binds each ciphertext to this key, so a
+// backend that implements it gets values bound to the exact key they are
+// stored under, backend prefix included.
+type StorageKeyer[K comparable] interface {
+	// StorageKey returns the key the backend stores key under for an operation
+	// given opts.
+	StorageKey(key K, opts ...OperationOption) string
+}
+
 type CacheSetError struct {
 	Message string
 }

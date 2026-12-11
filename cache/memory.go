@@ -106,6 +106,12 @@ func (c *InMemoryCache[K, V]) Delete(key K, opts ...OperationOption) error {
 	return nil
 }
 
+// StorageKey returns the key that key is stored under for an operation given
+// opts: <backend-prefix><operation-prefix><hash(key)>.
+func (c *InMemoryCache[K, V]) StorageKey(key K, opts ...OperationOption) string {
+	return buildKey(key, c.cfg.keyPrefix, opts...)
+}
+
 func (c *InMemoryCache[K, V]) Purge() error {
 	c.cache.DeleteAll()
 
