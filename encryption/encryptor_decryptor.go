@@ -108,7 +108,8 @@ func validateLegacyNonces(cfg options) error {
 		return fmt.Errorf("%w: must be exactly %d bytes, got %d", ErrInvalidNonce, NonceLength, len(cfg.legacyDecryptNonce))
 	}
 	if cfg.legacyNonce != nil && cfg.legacyDecryptNonce != nil {
-		return fmt.Errorf("%w: WithLegacyNonce and WithLegacyDecryptNonce cannot be combined", ErrIncompatibleOptions)
+		// Message kept exactly as released; callers may match on it.
+		return fmt.Errorf("WithLegacyNonce and WithLegacyDecryptNonce cannot be combined")
 	}
 	return nil
 }
