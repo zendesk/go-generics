@@ -25,14 +25,14 @@ type Item[K comparable, V any] interface {
 //     iteration count, which must match on every replica.
 //   - NewEncryptedCacheWithKey and NewEncryptedCacheWithKeyring take raw
 //     32-byte keys, support key rotation, and bind every value to the key it
-//     is stored under. Prefer them for anything shared or persisted.
+//     is stored under. Prefer them for new data that is shared or persisted.
+//
+// Its fields are exactly those of the v1.2.5 release, so its size and fmt
+// representation (which HashAny hashes) are unchanged.
 type EncryptedCache[K comparable, V any] struct {
 	ed      *encryption.EncryptorDecryptor[V]
 	backend CacheBackendAdapter[K, []byte]
 	cfg     cacheBackendCfg[K, V]
-	// associatedData returns the data each value is bound to; nil means
-	// values are not bound (the unversioned format).
-	associatedData func(key K, opts ...OperationOption) []byte
 }
 
 // NewEncryptedCache provides a new EncryptedCache with default configurations
@@ -68,7 +68,13 @@ func NewEncryptedCacheWithIterations[K comparable, V any](backend CacheBackendAd
 	if err != nil {
 		return nil, fmt.Errorf("error creating new encryptor: %w", err)
 	}
-	return newUnboundEncryptedCache(ed, backend, cfg)
+	e := &EncryptedCache[K, V]{
+		ed:      ed,
+		backend: backend,
+		cfg:     cfg,
+	}
+
+	return e, nil
 }
 
 // NewEncryptedCacheWithPassword creates a new EncryptedCache with a caller-supplied password.
@@ -84,7 +90,14 @@ func NewEncryptedCacheWithPassword[K comparable, V any](backend CacheBackendAdap
 	if err != nil {
 		return nil, fmt.Errorf("error creating new encryptor: %w", err)
 	}
-	return newUnboundEncryptedCache(ed, backend, cfg)
+
+	e := &EncryptedCache[K, V]{
+		ed:      ed,
+		backend: backend,
+		cfg:     cfg,
+	}
+
+	return e, nil
 }
 
 // Deprecated: NewEncryptedCacheWithPasswordNonce is replaced by NewEncryptedCacheWithPassword.
@@ -94,15 +107,24 @@ func NewEncryptedCacheWithPasswordNonce[K comparable, V any](backend CacheBacken
 }
 
 // NewEncryptedCacheWithKey creates an EncryptedCache from a raw 32-byte key
-// (encryption.KeyLength), with no PBKDF2 step. It is
-// NewEncryptedCacheWithKeyring with a keyring holding only key, under
-// encryption.DefaultKeyID, as the active key.
+// (encryption.AES256KeyLength), with no PBKDF2 step. It is
+// NewEncryptedCacheWithKeyring with a keyring holding only key, as the active
+// key under key ID 1.
 //
 // Every replica given the same key reads the same values. See
 // NewEncryptedCacheWithKeyring for how values are bound to their storage key.
+// It writes the versioned envelope, so it is not a drop-in replacement for
+// NewEncryptedCacheWithPassword on a backend that already holds values; see
+// encryption.WithUnversionedKeyID for migrating.
 func NewEncryptedCacheWithKey[K comparable, V any](backend CacheBackendAdapter[K, []byte], key []byte, opts ...CacheBackendOption[K, V]) (*EncryptedCache[K, V], error) {
-	keyring := encryption.Keyring{Active: encryption.DefaultKeyID, Keys: map[byte][]byte{encryption.DefaultKeyID: key}}
-	return NewEncryptedCacheWithKeyring[K, V](backend, keyring, opts...)
+	cfg := setBackendOpts(opts...)
+
+	ed, err := encryption.NewWithKey[V](key, cfg.encryptionOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("error creating new encryptor: %w", err)
+	}
+
+	return &EncryptedCache[K, V]{ed: ed, backend: backend, cfg: cfg}, nil
 }
 
 // NewEncryptedCacheWithKeyring creates an EncryptedCache that seals values in
@@ -110,21 +132,20 @@ func NewEncryptedCacheWithKey[K comparable, V any](backend CacheBackendAdapter[K
 // any listed key, so keys can be rotated without making stored values
 // unreadable (see encryption.NewWithKeyring for the rollout steps). A keyring
 // with no active key is open-only: Get works and Set fails with
-// encryption.ErrNoActiveKey.
+// encryption.ErrNoActiveEnvelopeKey.
 //
 // Each value is bound to the key it is stored under: for RedisCache and
 // InMemoryCache the exact key, backend prefix included; for a custom backend
 // its StorageKey if it implements StorageKeyer, otherwise
-// <operation-prefix><hash(key)>. Bytes copied
-// from one key to another, or written under one operation prefix and read
-// under another, fail to decrypt. Because the backend prefix is part of the
-// binding, changing it makes existing values unreadable. Pass
-// WithAssociatedDataFunc to bind to something else.
+// <operation-prefix><hash(key)>. Bytes copied from one key to another, or
+// written under one operation prefix and read under another, fail to
+// decrypt. Because the backend prefix is part of the binding, changing it
+// makes existing values unreadable.
 //
 // Encryption options such as encryption.WithPlaintextFallback, for reading
 // values written by an unencrypted cache, are passed with
 // WithEncryptionOptions.
-func NewEncryptedCacheWithKeyring[K comparable, V any](backend CacheBackendAdapter[K, []byte], keyring encryption.Keyring, opts ...CacheBackendOption[K, V]) (*EncryptedCache[K, V], error) {
+func NewEncryptedCacheWithKeyring[K comparable, V any](backend CacheBackendAdapter[K, []byte], keyring encryption.EnvelopeKeyring, opts ...CacheBackendOption[K, V]) (*EncryptedCache[K, V], error) {
 	cfg := setBackendOpts(opts...)
 
 	ed, err := encryption.NewWithKeyring[V](keyring, cfg.encryptionOpts...)
@@ -132,49 +153,24 @@ func NewEncryptedCacheWithKeyring[K comparable, V any](backend CacheBackendAdapt
 		return nil, fmt.Errorf("error creating new encryptor: %w", err)
 	}
 
-	storageKey := storageKeyFunc(backend)
-	bind := func(storageKey string) []byte { return []byte(storageKey) }
-	if cfg.associatedDataFunc != nil {
-		bind = cfg.associatedDataFunc
-	}
-
-	return &EncryptedCache[K, V]{
-		ed:      ed,
-		backend: backend,
-		cfg:     cfg,
-		associatedData: func(key K, opts ...OperationOption) []byte {
-			return bind(storageKey(key, opts...))
-		},
-	}, nil
+	return &EncryptedCache[K, V]{ed: ed, backend: backend, cfg: cfg}, nil
 }
 
-// storageKeyFunc returns how backend names the key a value is stored under.
-// The built-in backends are resolved here rather than through methods on
-// them, so their method sets stay as released.
-func storageKeyFunc[K comparable](backend CacheBackendAdapter[K, []byte]) func(key K, opts ...OperationOption) string {
+// storageKey returns the key backend stores key under for an operation given
+// opts, which a keyring cache binds each value to. The built-in backends are
+// resolved here rather than through methods on them, so their method sets
+// stay as released.
+func storageKey[K comparable](backend CacheBackendAdapter[K, []byte], key K, opts ...OperationOption) string {
 	switch b := backend.(type) {
 	case *RedisCache[K, []byte]:
-		return func(key K, opts ...OperationOption) string { return buildKey(key, b.cfg.keyPrefix, opts...) }
+		return buildKey(key, b.cfg.keyPrefix, opts...)
 	case *InMemoryCache[K, []byte]:
-		return func(key K, opts ...OperationOption) string { return buildKey(key, b.cfg.keyPrefix, opts...) }
+		return buildKey(key, b.cfg.keyPrefix, opts...)
 	case StorageKeyer[K]:
-		return b.StorageKey
+		return b.StorageKey(key, opts...)
 	default:
-		return func(key K, opts ...OperationOption) string { return buildKey(key, "", opts...) }
+		return buildKey(key, "", opts...)
 	}
-}
-
-// newUnboundEncryptedCache builds a cache over an unversioned-format
-// encryptor, whose values carry no associated data.
-func newUnboundEncryptedCache[K comparable, V any](ed *encryption.EncryptorDecryptor[V], backend CacheBackendAdapter[K, []byte], cfg cacheBackendCfg[K, V]) (*EncryptedCache[K, V], error) {
-	if cfg.associatedDataFunc != nil {
-		return nil, fmt.Errorf("%w: WithAssociatedDataFunc requires NewEncryptedCacheWithKey or NewEncryptedCacheWithKeyring", encryption.ErrAssociatedDataUnsupported)
-	}
-	return &EncryptedCache[K, V]{
-		ed:      ed,
-		backend: backend,
-		cfg:     cfg,
-	}, nil
 }
 
 func (c *EncryptedCache[K, V]) Get(key K, opts ...OperationOption) (v V, wasFound bool, err error) {
@@ -188,10 +184,10 @@ func (c *EncryptedCache[K, V]) Get(key K, opts ...OperationOption) (v V, wasFoun
 		return v, false, nil
 	}
 
-	if c.associatedData == nil {
-		v, err = c.ed.Decrypt(encryptedBytes)
+	if encryption.UsesVersionedEnvelope(c.ed) {
+		v, err = encryption.DecryptWithAssociatedData(c.ed, encryptedBytes, []byte(storageKey(c.backend, key, opts...)))
 	} else {
-		v, err = encryption.DecryptWithAssociatedData(c.ed, encryptedBytes, c.associatedData(key, opts...))
+		v, err = c.ed.Decrypt(encryptedBytes)
 	}
 	if err != nil {
 		return v, false, fmt.Errorf("error decrypting bytes returned from cache: %w", err)
@@ -208,10 +204,10 @@ func (c *EncryptedCache[K, V]) Set(key K, value V, opts ...OperationOption) erro
 	// Encrypt the binary value
 	var encryptedBytes []byte
 	var err error
-	if c.associatedData == nil {
-		encryptedBytes, err = c.ed.Encrypt(value)
+	if encryption.UsesVersionedEnvelope(c.ed) {
+		encryptedBytes, err = encryption.EncryptWithAssociatedData(c.ed, value, []byte(storageKey(c.backend, key, opts...)))
 	} else {
-		encryptedBytes, err = encryption.EncryptWithAssociatedData(c.ed, value, c.associatedData(key, opts...))
+		encryptedBytes, err = c.ed.Encrypt(value)
 	}
 	if err != nil {
 		return fmt.Errorf("error encrypting value: %w", err)

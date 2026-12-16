@@ -17,7 +17,7 @@ func Fuzz_Envelope_Decrypt(f *testing.F) {
 	f.Add("long value long value", []byte("a"), []byte("a"), 2, byte(0xff))
 	f.Add("x", []byte(nil), []byte(nil), -1, byte(0))
 
-	ed, err := NewWithKeyring[string](Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
+	ed, err := NewWithKeyring[string](EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
 	if err != nil {
 		f.Fatal(err)
 	}

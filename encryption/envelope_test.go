@@ -18,11 +18,11 @@ import (
 )
 
 var (
-	testKey1 = bytes.Repeat([]byte{0x11}, KeyLength)
-	testKey2 = bytes.Repeat([]byte{0x22}, KeyLength)
+	testKey1 = bytes.Repeat([]byte{0x11}, AES256KeyLength)
+	testKey2 = bytes.Repeat([]byte{0x22}, AES256KeyLength)
 )
 
-func mustKeyring[T any](t *testing.T, keyring Keyring, opts ...Option) *EncryptorDecryptor[T] {
+func mustKeyring[T any](t *testing.T, keyring EnvelopeKeyring, opts ...Option) *EncryptorDecryptor[T] {
 	t.Helper()
 	ed, err := NewWithKeyring[T](keyring, opts...)
 	if err != nil {
@@ -49,11 +49,11 @@ func TestNewWithKey_RoundtripAndHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
-	if want := []byte{0x00, 'G', EnvelopeVersion, DefaultKeyID}; !bytes.Equal(ct[:4], want) {
+	if want := []byte{0x00, 'G', envelopeVersion, defaultKeyID}; !bytes.Equal(ct[:4], want) {
 		t.Fatalf("header = %x, want %x", ct[:4], want)
 	}
-	if !IsEnvelope(ct) {
-		t.Fatal("IsEnvelope(ciphertext) = false")
+	if !IsVersionedEnvelope(ct) {
+		t.Fatal("IsVersionedEnvelope(ciphertext) = false")
 	}
 	got, err := ed.Decrypt(ct)
 	if err != nil || got != "hello" {
@@ -79,7 +79,7 @@ func TestNewWithKey_RoundtripAndHeader(t *testing.T) {
 // cipher.NewGCM, which pins the documented layout:
 // 0x00 'G' version keyID | nonce | ciphertext+tag, AAD = header || associated data.
 func TestEnvelope_WireFormat(t *testing.T) {
-	ed := mustKeyring[string](t, Keyring{Active: 7, Keys: map[byte][]byte{7: testKey1}})
+	ed := mustKeyring[string](t, EnvelopeKeyring{Active: 7, Keys: map[byte][]byte{7: testKey1}})
 	aad := []byte("session:abc")
 	ct := mustSeal(t, ed, "pinned", aad)
 
@@ -126,21 +126,21 @@ func TestEnvelope_AssociatedData(t *testing.T) {
 	}
 	for name, aad := range refusals {
 		t.Run(name, func(t *testing.T) {
-			if _, err := DecryptWithAssociatedData(ed, ct, aad); !errors.Is(err, ErrAuthenticationFailed) {
-				t.Fatalf("got %v, want ErrAuthenticationFailed", err)
+			if _, err := DecryptWithAssociatedData(ed, ct, aad); !errors.Is(err, ErrEnvelopeAuthenticationFailed) {
+				t.Fatalf("got %v, want ErrEnvelopeAuthenticationFailed", err)
 			}
 		})
 	}
 
 	// Sealed without associated data, opening with some must fail too.
 	unbound := mustSeal(t, ed, "x", nil)
-	if _, err := DecryptWithAssociatedData(ed, unbound, []byte("k")); !errors.Is(err, ErrAuthenticationFailed) {
-		t.Fatalf("got %v, want ErrAuthenticationFailed", err)
+	if _, err := DecryptWithAssociatedData(ed, unbound, []byte("k")); !errors.Is(err, ErrEnvelopeAuthenticationFailed) {
+		t.Fatalf("got %v, want ErrEnvelopeAuthenticationFailed", err)
 	}
 }
 
 func TestEnvelope_TamperRefusals(t *testing.T) {
-	ed := mustKeyring[string](t, Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
+	ed := mustKeyring[string](t, EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
 	aad := []byte("k")
 	ct := mustSeal(t, ed, "value", aad)
 
@@ -154,18 +154,18 @@ func TestEnvelope_TamperRefusals(t *testing.T) {
 		input   []byte
 		wantErr error
 	}{
-		{"wrong version", tamper(2, 2), ErrUnsupportedVersion},
-		{"version zero", tamper(2, 0), ErrUnsupportedVersion},
-		{"unknown key id", tamper(3, 9), ErrUnknownKeyID},
-		{"reserved key id 0", tamper(3, 0), ErrUnknownKeyID},
-		{"key id swapped to another listed key", tamper(3, 2), ErrAuthenticationFailed},
-		{"marker byte", tamper(0, 0x01), ErrMalformedCiphertext},
-		{"tag byte", tamper(1, 'X'), ErrMalformedCiphertext},
-		{"nonce", tamper(5, ct[5]^1), ErrAuthenticationFailed},
-		{"ciphertext body", tamper(len(ct)-1, ct[len(ct)-1]^1), ErrAuthenticationFailed},
+		{"wrong version", tamper(2, 2), ErrUnsupportedEnvelopeVersion},
+		{"version zero", tamper(2, 0), ErrUnsupportedEnvelopeVersion},
+		{"unknown key id", tamper(3, 9), ErrUnknownEnvelopeKeyID},
+		{"reserved key id 0", tamper(3, 0), ErrUnknownEnvelopeKeyID},
+		{"key id swapped to another listed key", tamper(3, 2), ErrEnvelopeAuthenticationFailed},
+		{"marker byte", tamper(0, 0x01), ErrMalformedEnvelope},
+		{"tag byte", tamper(1, 'X'), ErrMalformedEnvelope},
+		{"nonce", tamper(5, ct[5]^1), ErrEnvelopeAuthenticationFailed},
+		{"ciphertext body", tamper(len(ct)-1, ct[len(ct)-1]^1), ErrEnvelopeAuthenticationFailed},
 		{"truncated header", ct[:3], ErrCiphertextTooShort},
 		{"truncated body", ct[:4+NonceLength+15], ErrCiphertextTooShort},
-		{"empty", nil, ErrMalformedCiphertext},
+		{"empty", nil, ErrMalformedEnvelope},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -178,17 +178,17 @@ func TestEnvelope_TamperRefusals(t *testing.T) {
 
 func TestKeyring_Rotation(t *testing.T) {
 	// Before rotation: only key 1.
-	before := mustKeyring[string](t, Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}})
+	before := mustKeyring[string](t, EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}})
 	oldCT := mustSeal(t, before, "old", []byte("k"))
 
 	// Step 1: readers learn key 2 with key 1 still active.
-	step1 := mustKeyring[string](t, Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
+	step1 := mustKeyring[string](t, EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
 	if ct := mustSeal(t, step1, "x", nil); ct[3] != 1 {
 		t.Fatalf("step 1 sealed under key %d, want 1", ct[3])
 	}
 
 	// Step 2: key 2 active; old values still open.
-	step2 := mustKeyring[string](t, Keyring{Active: 2, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
+	step2 := mustKeyring[string](t, EnvelopeKeyring{Active: 2, Keys: map[byte][]byte{1: testKey1, 2: testKey2}})
 	newCT := mustSeal(t, step2, "new", []byte("k"))
 	if newCT[3] != 2 {
 		t.Fatalf("step 2 sealed under key %d, want 2", newCT[3])
@@ -203,14 +203,14 @@ func TestKeyring_Rotation(t *testing.T) {
 	}
 
 	// A reader that never got key 2 refuses new values rather than misreading them.
-	if _, err := DecryptWithAssociatedData(before, newCT, []byte("k")); !errors.Is(err, ErrUnknownKeyID) {
-		t.Fatalf("reader without key 2: got %v, want ErrUnknownKeyID", err)
+	if _, err := DecryptWithAssociatedData(before, newCT, []byte("k")); !errors.Is(err, ErrUnknownEnvelopeKeyID) {
+		t.Fatalf("reader without key 2: got %v, want ErrUnknownEnvelopeKeyID", err)
 	}
 
 	// Step 3: key 1 removed; values sealed under it are refused.
-	step3 := mustKeyring[string](t, Keyring{Active: 2, Keys: map[byte][]byte{2: testKey2}})
-	if _, err := DecryptWithAssociatedData(step3, oldCT, []byte("k")); !errors.Is(err, ErrUnknownKeyID) {
-		t.Fatalf("removed key: got %v, want ErrUnknownKeyID", err)
+	step3 := mustKeyring[string](t, EnvelopeKeyring{Active: 2, Keys: map[byte][]byte{2: testKey2}})
+	if _, err := DecryptWithAssociatedData(step3, oldCT, []byte("k")); !errors.Is(err, ErrUnknownEnvelopeKeyID) {
+		t.Fatalf("removed key: got %v, want ErrUnknownEnvelopeKeyID", err)
 	}
 	if got, err := DecryptWithAssociatedData(step3, newCT, []byte("k")); err != nil || got != "new" {
 		t.Fatalf("step 3 new value: %q, %v", got, err)
@@ -218,15 +218,15 @@ func TestKeyring_Rotation(t *testing.T) {
 }
 
 func TestKeyring_OpenOnly(t *testing.T) {
-	writer := mustKeyring[string](t, Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}})
+	writer := mustKeyring[string](t, EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}})
 	ct := mustSeal(t, writer, "v", nil)
 
-	openOnly := mustKeyring[string](t, Keyring{Keys: map[byte][]byte{1: testKey1}})
+	openOnly := mustKeyring[string](t, EnvelopeKeyring{Keys: map[byte][]byte{1: testKey1}})
 	if got, err := openOnly.Decrypt(ct); err != nil || got != "v" {
 		t.Fatalf("open-only Decrypt: %q, %v", got, err)
 	}
-	if _, err := openOnly.Encrypt("v"); !errors.Is(err, ErrNoActiveKey) {
-		t.Fatalf("open-only Encrypt: got %v, want ErrNoActiveKey", err)
+	if _, err := openOnly.Encrypt("v"); !errors.Is(err, ErrNoActiveEnvelopeKey) {
+		t.Fatalf("open-only Encrypt: got %v, want ErrNoActiveEnvelopeKey", err)
 	}
 }
 
@@ -234,22 +234,22 @@ func TestNewWithKeyring_Validation(t *testing.T) {
 	decodeString := func(b []byte) (string, error) { return string(b), nil }
 	cases := []struct {
 		name    string
-		keyring Keyring
+		keyring EnvelopeKeyring
 		opts    []Option
 		wantErr error
 	}{
-		{"no keys", Keyring{}, nil, ErrInvalidKeyring},
-		{"key id 0", Keyring{Keys: map[byte][]byte{0: testKey1}}, nil, ErrInvalidKeyring},
-		{"short key", Keyring{Keys: map[byte][]byte{1: testKey1[:16]}}, nil, ErrInvalidKey},
-		{"long key", Keyring{Keys: map[byte][]byte{1: append(bytes.Clone(testKey1), 0)}}, nil, ErrInvalidKey},
-		{"active not listed", Keyring{Active: 2, Keys: map[byte][]byte{1: testKey1}}, nil, ErrInvalidKeyring},
-		{"WithLegacyNonce", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithLegacyNonce([]byte("legacy-none1"))}, ErrIncompatibleOptions},
-		{"WithLegacyDecryptNonce without unversioned key", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithLegacyDecryptNonce([]byte("legacy-none1"))}, ErrIncompatibleOptions},
-		{"WithLegacyDecryptNonce wrong length", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithUnversionedKeyID(1), WithLegacyDecryptNonce([]byte("short"))}, ErrInvalidNonce},
-		{"unversioned key not listed", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithUnversionedKeyID(2)}, ErrInvalidKeyring},
-		{"plaintext with unversioned", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithUnversionedKeyID(1), WithPlaintextFallback(decodeString)}, ErrIncompatibleOptions},
-		{"plaintext decoder for another type", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithPlaintextFallback(func([]byte) (int, error) { return 0, nil })}, ErrIncompatibleOptions},
-		{"nil plaintext decoder", Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithPlaintextFallback[string](nil)}, ErrIncompatibleOptions},
+		{"no keys", EnvelopeKeyring{}, nil, ErrInvalidEnvelopeKeyring},
+		{"key id 0", EnvelopeKeyring{Keys: map[byte][]byte{0: testKey1}}, nil, ErrInvalidEnvelopeKeyring},
+		{"short key", EnvelopeKeyring{Keys: map[byte][]byte{1: testKey1[:16]}}, nil, ErrInvalidEnvelopeKey},
+		{"long key", EnvelopeKeyring{Keys: map[byte][]byte{1: append(bytes.Clone(testKey1), 0)}}, nil, ErrInvalidEnvelopeKey},
+		{"active not listed", EnvelopeKeyring{Active: 2, Keys: map[byte][]byte{1: testKey1}}, nil, ErrInvalidEnvelopeKeyring},
+		{"WithLegacyNonce", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithLegacyNonce([]byte("legacy-none1"))}, ErrIncompatibleEncryptionOptions},
+		{"WithLegacyDecryptNonce without unversioned key", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithLegacyDecryptNonce([]byte("legacy-none1"))}, ErrIncompatibleEncryptionOptions},
+		{"WithLegacyDecryptNonce wrong length", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithUnversionedKeyID(1), WithLegacyDecryptNonce([]byte("short"))}, ErrInvalidNonce},
+		{"unversioned key not listed", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithUnversionedKeyID(2)}, ErrInvalidEnvelopeKeyring},
+		{"plaintext with unversioned", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithUnversionedKeyID(1), WithPlaintextFallback(decodeString)}, ErrIncompatibleEncryptionOptions},
+		{"plaintext decoder for another type", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithPlaintextFallback(func([]byte) (int, error) { return 0, nil })}, ErrIncompatibleEncryptionOptions},
+		{"nil plaintext decoder", EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, []Option{WithPlaintextFallback[string](nil)}, ErrIncompatibleEncryptionOptions},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -258,8 +258,8 @@ func TestNewWithKeyring_Validation(t *testing.T) {
 			}
 		})
 	}
-	if _, err := NewWithKey[string](testKey1[:31]); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("NewWithKey short key: got %v, want ErrInvalidKey", err)
+	if _, err := NewWithKey[string](testKey1[:31]); !errors.Is(err, ErrInvalidEnvelopeKey) {
+		t.Fatalf("NewWithKey short key: got %v, want ErrInvalidEnvelopeKey", err)
 	}
 }
 
@@ -288,10 +288,10 @@ func TestUnversionedConstructors_RefuseEnvelopeOnlyFeatures(t *testing.T) {
 		"WithPlaintextFallback": WithPlaintextFallback(func(b []byte) (string, error) { return string(b), nil }),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := NewWithPassword[string]([]byte("password"), salt, MinIterations, opt); !errors.Is(err, ErrIncompatibleOptions) {
+			if _, err := NewWithPassword[string]([]byte("password"), salt, MinIterations, opt); !errors.Is(err, ErrIncompatibleEncryptionOptions) {
 				t.Fatalf("NewWithPassword: got %v", err)
 			}
-			if _, err := New[string](salt, MinIterations, opt); !errors.Is(err, ErrIncompatibleOptions) {
+			if _, err := New[string](salt, MinIterations, opt); !errors.Is(err, ErrIncompatibleEncryptionOptions) {
 				t.Fatalf("New: got %v", err)
 			}
 		})
@@ -300,23 +300,23 @@ func TestUnversionedConstructors_RefuseEnvelopeOnlyFeatures(t *testing.T) {
 
 func TestDeriveKey(t *testing.T) {
 	password, salt := []byte("password"), []byte("1234567890abcdef")
-	key, err := DeriveKey(password, salt, MinIterations)
+	key, err := DerivePasswordKey(password, salt, MinIterations)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := pbkdf2.Key(password, salt, MinIterations, KeyLength, sha256.New); !bytes.Equal(key, want) {
-		t.Fatal("DeriveKey differs from the PBKDF2 derivation NewWithPassword uses")
+	if want := pbkdf2.Key(password, salt, MinIterations, AES256KeyLength, sha256.New); !bytes.Equal(key, want) {
+		t.Fatal("DerivePasswordKey differs from the PBKDF2 derivation NewWithPassword uses")
 	}
-	if _, err := DeriveKey(password, []byte("short"), MinIterations); !errors.Is(err, ErrSaltTooShort) {
+	if _, err := DerivePasswordKey(password, []byte("short"), MinIterations); !errors.Is(err, ErrSaltTooShort) {
 		t.Fatalf("short salt: got %v", err)
 	}
-	if _, err := DeriveKey(password, salt, 4096); !errors.Is(err, ErrIterationsTooLow) {
+	if _, err := DerivePasswordKey(password, salt, 4096); !errors.Is(err, ErrIterationsTooLow) {
 		t.Fatalf("low iterations: got %v", err)
 	}
-	if _, err := DeriveKey(password, []byte("saltyvalu2"), 4096, WithAllowLegacyParameters()); err != nil {
+	if _, err := DerivePasswordKey(password, []byte("saltyvalu2"), 4096, WithAllowLegacyParameters()); err != nil {
 		t.Fatalf("legacy parameters: %v", err)
 	}
-	if _, err := DeriveKey(password, nil, 4096, WithAllowLegacyParameters()); !errors.Is(err, ErrSaltTooShort) {
+	if _, err := DerivePasswordKey(password, nil, 4096, WithAllowLegacyParameters()); !errors.Is(err, ErrSaltTooShort) {
 		t.Fatalf("empty salt with legacy parameters: got %v", err)
 	}
 }
@@ -339,11 +339,11 @@ func TestMigrateFromPasswordToKeyring(t *testing.T) {
 	}
 	fixed := encryptLegacyV0(t, password, salt, legacyNonce, iterations, "fixed-nonce")
 
-	derived, err := DeriveKey(password, salt, iterations, WithAllowLegacyParameters())
+	derived, err := DerivePasswordKey(password, salt, iterations, WithAllowLegacyParameters())
 	if err != nil {
 		t.Fatal(err)
 	}
-	keyring := Keyring{Active: 2, Keys: map[byte][]byte{1: derived, 2: testKey2}}
+	keyring := EnvelopeKeyring{Active: 2, Keys: map[byte][]byte{1: derived, 2: testKey2}}
 
 	migrating := mustKeyring[string](t, keyring, WithUnversionedKeyID(1), WithLegacyDecryptNonce(legacyNonce))
 	for want, ct := range map[string][]byte{"nonce-prefixed": prefixed, "fixed-nonce": fixed} {
@@ -359,7 +359,7 @@ func TestMigrateFromPasswordToKeyring(t *testing.T) {
 	if got, err := DecryptWithAssociatedData(migrating, sealed, []byte("k")); err != nil || got != "new" {
 		t.Fatalf("envelope: %q, %v", got, err)
 	}
-	if _, err := DecryptWithAssociatedData(migrating, sealed, []byte("other")); !errors.Is(err, ErrAuthenticationFailed) {
+	if _, err := DecryptWithAssociatedData(migrating, sealed, []byte("other")); !errors.Is(err, ErrEnvelopeAuthenticationFailed) {
 		t.Fatalf("moved envelope must not fall back to the unversioned format: got %v", err)
 	}
 	tampered := bytes.Clone(prefixed)
@@ -386,12 +386,12 @@ func TestPlaintextFallback(t *testing.T) {
 		err := json.Unmarshal(b, &r)
 		return r, err
 	}
-	keyring := Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}
+	keyring := EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}
 	ed := mustKeyring[record](t, keyring, WithPlaintextFallback(decode))
 
 	legacy := []byte(`{"user":"alice"}`)
-	if IsEnvelope(legacy) {
-		t.Fatal("IsEnvelope(JSON) = true")
+	if IsVersionedEnvelope(legacy) {
+		t.Fatal("IsVersionedEnvelope(JSON) = true")
 	}
 	got, err := DecryptWithAssociatedData(ed, legacy, []byte("k"))
 	if err != nil || got.User != "alice" {
@@ -408,9 +408,9 @@ func TestPlaintextFallback(t *testing.T) {
 		input   []byte
 		wantErr error
 	}{
-		"moved envelope":    {sealed, ErrAuthenticationFailed},
-		"marker, wrong tag": {append([]byte{0x00, 'X'}, legacy...), ErrMalformedCiphertext},
-		"marker only":       {[]byte{0x00}, ErrMalformedCiphertext},
+		"moved envelope":    {sealed, ErrEnvelopeAuthenticationFailed},
+		"marker, wrong tag": {append([]byte{0x00, 'X'}, legacy...), ErrMalformedEnvelope},
+		"marker only":       {[]byte{0x00}, ErrMalformedEnvelope},
 	}
 	for name, tc := range refusals {
 		t.Run(name, func(t *testing.T) {
@@ -427,8 +427,8 @@ func TestPlaintextFallback(t *testing.T) {
 
 	// Without the option, plaintext is refused.
 	strict := mustKeyring[record](t, keyring)
-	if _, err := strict.Decrypt(legacy); !errors.Is(err, ErrMalformedCiphertext) {
-		t.Fatalf("strict: got %v, want ErrMalformedCiphertext", err)
+	if _, err := strict.Decrypt(legacy); !errors.Is(err, ErrMalformedEnvelope) {
+		t.Fatalf("strict: got %v, want ErrMalformedEnvelope", err)
 	}
 }
 
@@ -448,18 +448,18 @@ func TestUnversionedValueThatLooksLikeAnEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nonce := []byte{0x00, 'G', EnvelopeVersion, 1, 5, 6, 7, 8, 9, 10, 11, 12}
+	nonce := []byte{0x00, 'G', envelopeVersion, 1, 5, 6, 7, 8, 9, 10, 11, 12}
 	ct := gcm.Seal(bytes.Clone(nonce), nonce, plain, nil)
-	if !IsEnvelope(ct) {
+	if !IsVersionedEnvelope(ct) {
 		t.Fatal("test value does not look like an envelope")
 	}
 
-	ed := mustKeyring[string](t, Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, WithUnversionedKeyID(1))
+	ed := mustKeyring[string](t, EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}}, WithUnversionedKeyID(1))
 	if got, err := ed.Decrypt(ct); err != nil || got != "lookalike" {
 		t.Fatalf("Decrypt = %q, %v", got, err)
 	}
-	strict := mustKeyring[string](t, Keyring{Active: 1, Keys: map[byte][]byte{1: testKey1}})
-	if _, err := strict.Decrypt(ct); !errors.Is(err, ErrAuthenticationFailed) {
-		t.Fatalf("strict: got %v, want ErrAuthenticationFailed", err)
+	strict := mustKeyring[string](t, EnvelopeKeyring{Active: 1, Keys: map[byte][]byte{1: testKey1}})
+	if _, err := strict.Decrypt(ct); !errors.Is(err, ErrEnvelopeAuthenticationFailed) {
+		t.Fatalf("strict: got %v, want ErrEnvelopeAuthenticationFailed", err)
 	}
 }

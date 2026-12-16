@@ -24,7 +24,8 @@ type CacheBackendAdapter[K comparable, V any] interface {
 // binds each ciphertext to that key. RedisCache and InMemoryCache do not need
 // it: their storage keys (backend prefix included) are resolved internally.
 // A backend that implements neither is bound to
-// <operation-prefix><hash(key)>.
+// <operation-prefix><hash(key)>. A backend that already has a StorageKey
+// method with this signature is called by the keyring constructors only.
 type StorageKeyer[K comparable] interface {
 	// StorageKey returns the key the backend stores key under for an operation
 	// given opts.

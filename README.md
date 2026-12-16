@@ -501,16 +501,17 @@ The key and keyring constructors write the versioned envelope described under
 [Keys, rotation and associated data](#keys-rotation-and-associated-data), and
 bind each value to the key it is stored under (for `RedisCache` and
 `InMemoryCache` the exact key, backend and operation prefixes included; a
-custom backend can report its key by implementing `cache.StorageKeyer`). Bytes copied from one key to
-another fail to decrypt with `encryption.ErrAuthenticationFailed` instead of
-being returned as the other key's value. Because the backend prefix is part
-of the binding, changing it makes existing values unreadable; pass
-`cache.WithAssociatedDataFunc` to bind to something else.
+custom backend can report its key by implementing `cache.StorageKeyer`).
+Bytes copied from one key to another fail to decrypt with
+`encryption.ErrEnvelopeAuthenticationFailed` instead of being returned as the
+other key's value. Because the backend prefix is part of the binding,
+changing it makes existing values unreadable. To bind to something else, use
+the `encryption` package directly with `encryption.EncryptWithAssociatedData`.
 
 Rotate keys with `NewEncryptedCacheWithKeyring`:
 
 ```go
-c, err := cache.NewEncryptedCacheWithKeyring[string, Session](redisCache, encryption.Keyring{
+c, err := cache.NewEncryptedCacheWithKeyring[string, Session](redisCache, encryption.EnvelopeKeyring{
     Active: 2,                                     // new values are sealed under key 2
     Keys:   map[byte][]byte{1: oldKey, 2: newKey}, // values under key 1 still read
 })
@@ -916,7 +917,7 @@ Encrypt with a raw key. For new data that is persisted or shared between process
         Age int
     }
 
-    // key is 32 random bytes (encryption.KeyLength), e.g. from your secret store.
+    // key is 32 random bytes (encryption.AES256KeyLength), e.g. from your secret store.
     ed, err := encryption.NewWithKey[Foo](key)
     if err != nil {
         return err
@@ -936,7 +937,7 @@ Encrypt with a raw key. For new data that is persisted or shared between process
 > **Existing deployment?** `NewWithKey` is not a drop-in replacement for
 > `NewWithPassword` on data you already store. It writes the versioned envelope,
 > which `New`, `NewWithPassword` and releases before v1.3.0 cannot read, and it
-> reads data they wrote only with `DeriveKey` + `WithUnversionedKeyID`. Follow
+> reads data they wrote only with `DerivePasswordKey` + `WithUnversionedKeyID`. Follow
 > [Migrating to a keyring](#migrating-to-a-keyring) and roll every reader out
 > before any writer.
 
@@ -976,11 +977,11 @@ Encrypt with an auto-generated secure password.
 The 4-byte header and the caller's associated data are the GCM additional
 data, so the version and key ID cannot be changed, and the value cannot be
 presented under other associated data, without failing authentication.
-`NewWithKey(key)` is a keyring holding `key` as the active key under
-`encryption.DefaultKeyID` (1).
+`NewWithKey(key)` is a keyring holding `key` as the active key under key
+ID 1.
 
 ```go
-ed, err := encryption.NewWithKeyring[Token](encryption.Keyring{
+ed, err := encryption.NewWithKeyring[Token](encryption.EnvelopeKeyring{
     Active: 2,
     Keys:   map[byte][]byte{1: oldKey, 2: newKey},
 })
@@ -990,10 +991,10 @@ sealed, err := encryption.EncryptWithAssociatedData(ed, token, []byte(storageKey
 token, err = encryption.DecryptWithAssociatedData(ed, sealed, []byte(storageKey))
 ```
 
-Refusals are distinct errors: `ErrAuthenticationFailed` (tampered, wrong key
+Refusals are distinct errors: `ErrEnvelopeAuthenticationFailed` (tampered, wrong key
 material, or other associated data, such as a value moved to another key),
-`ErrUnknownKeyID` (the key is not in the keyring), `ErrUnsupportedVersion`,
-`ErrMalformedCiphertext` (not an envelope) and `ErrCiphertextTooShort`.
+`ErrUnknownEnvelopeKeyID` (the key is not in the keyring), `ErrUnsupportedEnvelopeVersion`,
+`ErrMalformedEnvelope` (not an envelope) and `ErrCiphertextTooShort`.
 
 To rotate keys, change the keyring in steps and roll each out to every
 reader before the next:
@@ -1003,7 +1004,7 @@ reader before the next:
 3. Remove the old key once every value sealed under it has expired or been rewritten.
 
 A keyring with `Active: 0` is open-only: it decrypts but `Encrypt` returns
-`ErrNoActiveKey`. Roll one out first when readers must know a key before any
+`ErrNoActiveEnvelopeKey`. Roll one out first when readers must know a key before any
 process writes with it.
 
 The unversioned format written by `New` and `NewWithPassword` has no version
@@ -1014,7 +1015,7 @@ methods so that the method set of `EncryptorDecryptor` stays as released.
 
 #### Migrating to a keyring
 
-From `NewWithPassword`: derive the existing key with `DeriveKey`, list it
+From `NewWithPassword`: derive the existing key with `DerivePasswordKey`, list it
 under its own key ID, and pass `WithUnversionedKeyID` so existing values keep
 reading while new values are sealed in the envelope. Add
 `WithLegacyDecryptNonce` to also read the pre-#18 fixed-nonce format.
@@ -1022,9 +1023,9 @@ Unversioned values carry no associated data, so they are not bound until
 rewritten; drop the option once none remain.
 
 ```go
-oldKey, err := encryption.DeriveKey(password, salt, iterations)
+oldKey, err := encryption.DerivePasswordKey(password, salt, iterations)
 ed, err := encryption.NewWithKeyring[Foo](
-    encryption.Keyring{Active: 2, Keys: map[byte][]byte{1: oldKey, 2: newKey}},
+    encryption.EnvelopeKeyring{Active: 2, Keys: map[byte][]byte{1: oldKey, 2: newKey}},
     encryption.WithUnversionedKeyID(1),
 )
 ```
@@ -1033,7 +1034,7 @@ From plaintext: `WithPlaintextFallback(decode)` reads a value that was never
 encrypted by passing it to `decode`, instead of failing. A value is plaintext
 only if its first byte is not `0x00` (every envelope starts with `0x00`; JSON
 and text never do), and a value that starts with `0x00` but is not a valid
-envelope is an error, never plaintext. `encryption.IsEnvelope` tells which
+envelope is an error, never plaintext. `encryption.IsVersionedEnvelope` tells which
 values still need sealing. It cannot be combined with `WithUnversionedKeyID`,
 whose values start with random bytes. Remove the option after the migration
 so that plaintext is refused.

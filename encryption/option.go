@@ -79,7 +79,7 @@ func WithLegacyDecryptNonce(nonce []byte) Option {
 // sealed in the versioned envelope.
 //
 // This is the migration path from NewWithPassword to a keyring: derive the
-// existing key with DeriveKey, list it under its own ID, and pass that ID
+// existing key with DerivePasswordKey, list it under its own ID, and pass that ID
 // here. Unversioned values carry no associated data, so they open whatever
 // associated data the caller passes; they become bound once rewritten.
 // Remove the option once no unversioned value remains. It cannot be combined
@@ -101,7 +101,7 @@ func WithUnversionedKeyID(id byte) Option {
 // first byte of every envelope; a value that starts with 0x00 but is not a
 // valid envelope is an error, never plaintext. decode must therefore be for
 // an encoding that never starts with 0x00, such as JSON or text. Use
-// IsEnvelope to tell which values still need sealing.
+// IsVersionedEnvelope to tell which values still need sealing.
 //
 // T must be the type the EncryptorDecryptor is constructed for. The option
 // cannot be combined with WithUnversionedKeyID, whose values start with

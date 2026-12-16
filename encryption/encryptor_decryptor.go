@@ -35,9 +35,9 @@ var ErrCiphertextTooShort = errors.New("ciphertext too short")
 // NewWithKeyring, whose versioned envelope carries associated data.
 var ErrAssociatedDataUnsupported = errors.New("associated data requires the versioned envelope format")
 
-// ErrIncompatibleOptions is returned when a constructor is given options that
-// cannot be combined, or that do not apply to that constructor.
-var ErrIncompatibleOptions = errors.New("incompatible encryption options")
+// ErrIncompatibleEncryptionOptions is returned when a constructor is given
+// options that cannot be combined, or that do not apply to that constructor.
+var ErrIncompatibleEncryptionOptions = errors.New("incompatible encryption options")
 
 // EncryptorDecryptor encrypts and decrypts values of type T with AES-256-GCM.
 //
@@ -48,17 +48,11 @@ var ErrIncompatibleOptions = errors.New("incompatible encryption options")
 //   - The versioned envelope, written by NewWithKey and NewWithKeyring. It
 //     carries a format version and a key ID, and authenticates both together
 //     with any caller-supplied associated data. See NewWithKeyring.
+//
+// Its fields are exactly those of the v1.2.5 release, so its size and its
+// fmt representation (which cache.HashAny hashes) are unchanged. A keyring
+// encryptor keeps its keyring in aesgcm (see keyringAEAD).
 type EncryptorDecryptor[T any] struct {
-	// keys holds the versioned-envelope keys by key ID. It is nil for
-	// encryptors that use only the unversioned format (New, NewWithPassword).
-	keys map[byte]cipher.AEAD
-	// active is the key ID new envelopes are sealed under. Zero means no
-	// envelope writes: either an unversioned-format encryptor, or an open-only
-	// keyring.
-	active byte
-
-	// aesgcm is the key for the unversioned format. It is nil when that format
-	// is neither written nor read.
 	aesgcm cipher.AEAD
 	// legacyNonce selects pre-#18 fixed-nonce writes (no nonce prefix).
 	// Decrypt can read both the old and new formats during a staged rollout.
@@ -66,10 +60,13 @@ type EncryptorDecryptor[T any] struct {
 	// legacyDecryptNonce is only tried after authenticated decryption with the
 	// per-message nonce fails; Encrypt always uses a fresh nonce in this mode.
 	legacyDecryptNonce []byte
+}
 
-	// plaintext decodes a value that is not sealed, when the caller opted in
-	// with WithPlaintextFallback.
-	plaintext func([]byte) (T, error)
+// keyring returns the keyring of an encryptor built by NewWithKey or
+// NewWithKeyring, and nil for the unversioned-format constructors.
+func (e *EncryptorDecryptor[T]) keyring() *keyringAEAD[T] {
+	kr, _ := e.aesgcm.(*keyringAEAD[T])
+	return kr
 }
 
 func validateSalt(salt []byte) error {
@@ -114,7 +111,7 @@ func validateLegacyNonces(cfg options) error {
 	return nil
 }
 
-// DeriveKey derives a 32-byte AES-256 key from password with PBKDF2-SHA256,
+// DerivePasswordKey derives a 32-byte AES-256 key from password with PBKDF2-SHA256,
 // exactly as NewWithPassword does, applying the same salt and iteration
 // validation (and the same WithAllowLegacyParameters opt-out; other options
 // are ignored).
@@ -124,11 +121,11 @@ func validateLegacyNonces(cfg options) error {
 // so records already written keep reading while new writes use the envelope.
 // A key that is already high-entropy (for example 32 bytes from crypto/rand)
 // gains nothing from PBKDF2; pass it to NewWithKey or NewWithKeyring directly.
-func DeriveKey(password, salt []byte, iterations int, opts ...Option) ([]byte, error) {
+func DerivePasswordKey(password, salt []byte, iterations int, opts ...Option) ([]byte, error) {
 	if err := validateDerivationParameters(salt, iterations, resolveOptions(opts...)); err != nil {
 		return nil, err
 	}
-	return pbkdf2.Key(password, salt, iterations, KeyLength, sha256.New), nil
+	return pbkdf2.Key(password, salt, iterations, AES256KeyLength, sha256.New), nil
 }
 
 func validateDerivationParameters(salt []byte, iterations int, cfg options) error {
@@ -171,12 +168,12 @@ func validateUnversioned(salt []byte, iterations int, cfg options) error {
 		return err
 	}
 	if cfg.unversionedKeyID != nil {
-		return fmt.Errorf("%w: WithUnversionedKeyID applies only to NewWithKey and NewWithKeyring", ErrIncompatibleOptions)
+		return fmt.Errorf("%w: WithUnversionedKeyID applies only to NewWithKey and NewWithKeyring", ErrIncompatibleEncryptionOptions)
 	}
 	if cfg.plaintextDecoder != nil {
 		// The unversioned format starts with a random nonce, so nothing tells
 		// it apart from a plaintext value.
-		return fmt.Errorf("%w: WithPlaintextFallback requires the versioned envelope (NewWithKey or NewWithKeyring)", ErrIncompatibleOptions)
+		return fmt.Errorf("%w: WithPlaintextFallback requires the versioned envelope (NewWithKey or NewWithKeyring)", ErrIncompatibleEncryptionOptions)
 	}
 	return nil
 }
@@ -184,7 +181,7 @@ func validateUnversioned(salt []byte, iterations int, cfg options) error {
 // newUnversioned builds an encryptor that writes and reads the unversioned
 // format, with the key derived from password. cfg must already be validated.
 func newUnversioned[T any](password, salt []byte, iterations int, cfg options) (*EncryptorDecryptor[T], error) {
-	aesgcm, err := newAEAD(pbkdf2.Key(password, salt, iterations, KeyLength, sha256.New))
+	aesgcm, err := newAEAD(pbkdf2.Key(password, salt, iterations, AES256KeyLength, sha256.New))
 	if err != nil {
 		return nil, err
 	}
@@ -277,13 +274,13 @@ func (e *EncryptorDecryptor[T]) Decrypt(ciphertext []byte) (T, error) {
 //
 // Associated data needs the versioned envelope: an encryptor from New or
 // NewWithPassword returns ErrAssociatedDataUnsupported when associatedData is
-// not empty. An open-only keyring returns ErrNoActiveKey.
+// not empty. An open-only keyring returns ErrNoActiveEnvelopeKey.
 func EncryptWithAssociatedData[T any](e *EncryptorDecryptor[T], value T, associatedData []byte) ([]byte, error) {
 	return e.encrypt(value, associatedData)
 }
 
 // DecryptWithAssociatedData decrypts ciphertext that EncryptWithAssociatedData
-// bound to associatedData. It fails with ErrAuthenticationFailed when
+// bound to associatedData. It fails with ErrEnvelopeAuthenticationFailed when
 // associatedData differs from the value used to encrypt, which is what a
 // ciphertext moved to another location looks like. With empty associatedData
 // it is e.Decrypt(ciphertext).
@@ -307,11 +304,11 @@ func (e *EncryptorDecryptor[T]) encrypt(value T, associatedData []byte) ([]byte,
 		return nil, err
 	}
 
-	if e.keys != nil {
-		if e.active == 0 {
-			return nil, ErrNoActiveKey
+	if kr := e.keyring(); kr != nil {
+		if kr.active == 0 {
+			return nil, ErrNoActiveEnvelopeKey
 		}
-		return e.sealEnvelope(plaintext, associatedData)
+		return kr.sealEnvelope(plaintext, associatedData)
 	}
 	if len(associatedData) > 0 {
 		return nil, ErrAssociatedDataUnsupported
@@ -334,31 +331,20 @@ func (e *EncryptorDecryptor[T]) encrypt(value T, associatedData []byte) ([]byte,
 func (e *EncryptorDecryptor[T]) decrypt(ciphertext, associatedData []byte) (T, error) {
 	var t T
 
-	if e.keys == nil && len(associatedData) > 0 {
-		return t, ErrAssociatedDataUnsupported
-	}
-
 	var decryptedBytes []byte
 	var err error
-	switch {
-	case e.keys == nil:
-		decryptedBytes, err = e.openUnversioned(ciphertext)
-	case IsEnvelope(ciphertext):
-		decryptedBytes, err = e.openEnvelope(ciphertext, associatedData)
-		if err != nil && e.aesgcm != nil {
-			// A value in the unversioned format starts with a random nonce,
-			// which matches the envelope marker about once in 2^16 values. Only
-			// an authenticated open in that format is accepted instead.
-			if unversioned, unversionedErr := e.openUnversioned(ciphertext); unversionedErr == nil {
-				decryptedBytes, err = unversioned, nil
-			}
+	if kr := e.keyring(); kr != nil {
+		var value T
+		var done bool
+		decryptedBytes, value, done, err = kr.decryptKeyring(ciphertext, associatedData)
+		if done {
+			return value, err
 		}
-	case e.aesgcm != nil:
-		decryptedBytes, err = e.openUnversioned(ciphertext)
-	case e.plaintext != nil && (len(ciphertext) == 0 || ciphertext[0] != envelopeMarker):
-		return e.plaintext(ciphertext)
-	default:
-		return t, fmt.Errorf("%w: not a versioned envelope", ErrMalformedCiphertext)
+	} else {
+		if len(associatedData) > 0 {
+			return t, ErrAssociatedDataUnsupported
+		}
+		decryptedBytes, err = openUnversioned(e.aesgcm, e.legacyNonce, e.legacyDecryptNonce, ciphertext)
 	}
 	if err != nil {
 		return t, err
@@ -379,26 +365,28 @@ func (e *EncryptorDecryptor[T]) decrypt(ciphertext, associatedData []byte) (T, e
 	return converted.T, err
 }
 
-// openUnversioned opens the unversioned format, [nonce|ciphertext|tag], and,
-// when a legacy nonce is configured, the pre-#18 fixed-nonce [ciphertext|tag].
-func (e *EncryptorDecryptor[T]) openUnversioned(ciphertext []byte) ([]byte, error) {
+// openUnversioned opens the unversioned format, [nonce|ciphertext|tag], with
+// aesgcm and, when a legacy nonce is configured, the pre-#18 fixed-nonce
+// [ciphertext|tag]. legacyNonce (WithLegacyNonce) takes precedence over
+// legacyDecryptNonce (WithLegacyDecryptNonce); at most one is set.
+func openUnversioned(aesgcm cipher.AEAD, legacyNonce, legacyDecryptNonce, ciphertext []byte) ([]byte, error) {
 	var decryptedBytes []byte
 	var err error
-	nonceSize := e.aesgcm.NonceSize()
-	if len(ciphertext) >= nonceSize+e.aesgcm.Overhead() {
-		decryptedBytes, err = e.aesgcm.Open(nil, ciphertext[:nonceSize], ciphertext[nonceSize:], nil)
+	nonceSize := aesgcm.NonceSize()
+	if len(ciphertext) >= nonceSize+aesgcm.Overhead() {
+		decryptedBytes, err = aesgcm.Open(nil, ciphertext[:nonceSize], ciphertext[nonceSize:], nil)
 	}
-	legacyNonce := e.legacyDecryptNonce
-	if e.legacyNonce != nil {
-		legacyNonce = e.legacyNonce
+	fixedNonce := legacyDecryptNonce
+	if legacyNonce != nil {
+		fixedNonce = legacyNonce
 	}
-	if legacyNonce != nil && decryptedBytes == nil && len(ciphertext) >= e.aesgcm.Overhead() {
-		decryptedBytes, err = e.aesgcm.Open(nil, legacyNonce, ciphertext, nil)
+	if fixedNonce != nil && decryptedBytes == nil && len(ciphertext) >= aesgcm.Overhead() {
+		decryptedBytes, err = aesgcm.Open(nil, fixedNonce, ciphertext, nil)
 	}
 	if decryptedBytes == nil && err == nil {
-		minLen := nonceSize + e.aesgcm.Overhead()
-		if legacyNonce != nil {
-			minLen = e.aesgcm.Overhead()
+		minLen := nonceSize + aesgcm.Overhead()
+		if fixedNonce != nil {
+			minLen = aesgcm.Overhead()
 		}
 		return nil, fmt.Errorf("%w: expected at least %d bytes, got %d", ErrCiphertextTooShort, minLen, len(ciphertext))
 	}
