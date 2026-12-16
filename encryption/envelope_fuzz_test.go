@@ -23,7 +23,7 @@ func Fuzz_Envelope_Decrypt(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, value string, sealAAD, openAAD []byte, flipAt int, flip byte) {
-		ct, err := ed.EncryptWithAssociatedData(value, sealAAD)
+		ct, err := EncryptWithAssociatedData(ed, value, sealAAD)
 		if err != nil {
 			t.Fatalf("Encrypt: %v", err)
 		}
@@ -34,7 +34,7 @@ func Fuzz_Envelope_Decrypt(f *testing.F) {
 			mutated = mutated[:(-flipAt)%len(mutated)]
 		}
 
-		got, err := ed.DecryptWithAssociatedData(mutated, openAAD)
+		got, err := DecryptWithAssociatedData(ed, mutated, openAAD)
 		unchanged := bytes.Equal(mutated, ct) && bytes.Equal(sealAAD, openAAD)
 		if unchanged && (err != nil || got != value) {
 			t.Fatalf("unchanged envelope: %q, %v", got, err)

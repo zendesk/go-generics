@@ -112,9 +112,10 @@ func NewEncryptedCacheWithKey[K comparable, V any](backend CacheBackendAdapter[K
 // with no active key is open-only: Get works and Set fails with
 // encryption.ErrNoActiveKey.
 //
-// Each value is bound to the key it is stored under: the backend's
-// StorageKey when the backend implements StorageKeyer (RedisCache and
-// InMemoryCache do), otherwise <operation-prefix><hash(key)>. Bytes copied
+// Each value is bound to the key it is stored under: for RedisCache and
+// InMemoryCache the exact key, backend prefix included; for a custom backend
+// its StorageKey if it implements StorageKeyer, otherwise
+// <operation-prefix><hash(key)>. Bytes copied
 // from one key to another, or written under one operation prefix and read
 // under another, fail to decrypt. Because the backend prefix is part of the
 // binding, changing it makes existing values unreadable. Pass
@@ -131,12 +132,7 @@ func NewEncryptedCacheWithKeyring[K comparable, V any](backend CacheBackendAdapt
 		return nil, fmt.Errorf("error creating new encryptor: %w", err)
 	}
 
-	storageKey := func(key K, opts ...OperationOption) string {
-		return buildKey(key, "", opts...)
-	}
-	if keyer, ok := backend.(StorageKeyer[K]); ok {
-		storageKey = keyer.StorageKey
-	}
+	storageKey := storageKeyFunc(backend)
 	bind := func(storageKey string) []byte { return []byte(storageKey) }
 	if cfg.associatedDataFunc != nil {
 		bind = cfg.associatedDataFunc
@@ -152,6 +148,22 @@ func NewEncryptedCacheWithKeyring[K comparable, V any](backend CacheBackendAdapt
 	}, nil
 }
 
+// storageKeyFunc returns how backend names the key a value is stored under.
+// The built-in backends are resolved here rather than through methods on
+// them, so their method sets stay as released.
+func storageKeyFunc[K comparable](backend CacheBackendAdapter[K, []byte]) func(key K, opts ...OperationOption) string {
+	switch b := backend.(type) {
+	case *RedisCache[K, []byte]:
+		return func(key K, opts ...OperationOption) string { return buildKey(key, b.cfg.keyPrefix, opts...) }
+	case *InMemoryCache[K, []byte]:
+		return func(key K, opts ...OperationOption) string { return buildKey(key, b.cfg.keyPrefix, opts...) }
+	case StorageKeyer[K]:
+		return b.StorageKey
+	default:
+		return func(key K, opts ...OperationOption) string { return buildKey(key, "", opts...) }
+	}
+}
+
 // newUnboundEncryptedCache builds a cache over an unversioned-format
 // encryptor, whose values carry no associated data.
 func newUnboundEncryptedCache[K comparable, V any](ed *encryption.EncryptorDecryptor[V], backend CacheBackendAdapter[K, []byte], cfg cacheBackendCfg[K, V]) (*EncryptedCache[K, V], error) {
@@ -165,15 +177,6 @@ func newUnboundEncryptedCache[K comparable, V any](ed *encryption.EncryptorDecry
 	}, nil
 }
 
-// boundTo returns the associated data the value for key is bound to, or nil
-// when values are not bound.
-func (c *EncryptedCache[K, V]) boundTo(key K, opts ...OperationOption) []byte {
-	if c.associatedData == nil {
-		return nil
-	}
-	return c.associatedData(key, opts...)
-}
-
 func (c *EncryptedCache[K, V]) Get(key K, opts ...OperationOption) (v V, wasFound bool, err error) {
 	encryptedBytes, _, err := c.backend.Get(key, opts...)
 	if err != nil {
@@ -185,7 +188,11 @@ func (c *EncryptedCache[K, V]) Get(key K, opts ...OperationOption) (v V, wasFoun
 		return v, false, nil
 	}
 
-	v, err = c.ed.DecryptWithAssociatedData(encryptedBytes, c.boundTo(key, opts...))
+	if c.associatedData == nil {
+		v, err = c.ed.Decrypt(encryptedBytes)
+	} else {
+		v, err = encryption.DecryptWithAssociatedData(c.ed, encryptedBytes, c.associatedData(key, opts...))
+	}
 	if err != nil {
 		return v, false, fmt.Errorf("error decrypting bytes returned from cache: %w", err)
 	}
@@ -199,7 +206,13 @@ func (c *EncryptedCache[K, V]) Delete(key K, opts ...OperationOption) error {
 
 func (c *EncryptedCache[K, V]) Set(key K, value V, opts ...OperationOption) error {
 	// Encrypt the binary value
-	encryptedBytes, err := c.ed.EncryptWithAssociatedData(value, c.boundTo(key, opts...))
+	var encryptedBytes []byte
+	var err error
+	if c.associatedData == nil {
+		encryptedBytes, err = c.ed.Encrypt(value)
+	} else {
+		encryptedBytes, err = encryption.EncryptWithAssociatedData(c.ed, value, c.associatedData(key, opts...))
+	}
 	if err != nil {
 		return fmt.Errorf("error encrypting value: %w", err)
 	}

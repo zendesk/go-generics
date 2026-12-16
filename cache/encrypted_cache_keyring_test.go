@@ -101,9 +101,10 @@ func TestEncryptedCacheWithKey_RedisBackendBindsRedisKey(t *testing.T) {
 	client := NewMockClient()
 	backend := cache.NewRedisCache[string, []byte](context.Background(), client, time.Minute, cache.WithPrefix[string, []byte]("svc:"))
 
-	keyer, ok := backend.(cache.StorageKeyer[string])
-	test.CheckOk(ok, "RedisCache does not implement StorageKeyer", t)
-	test.CheckEqual(keyer.StorageKey("k", cache.WithKeyPrefix("op:")), "storage key", "svc:op:"+cache.HashAny("k"), t)
+	// The released backends keep their method sets: no StorageKey method.
+	if _, ok := backend.(cache.StorageKeyer[string]); ok {
+		t.Fatal("RedisCache must not gain a StorageKey method")
+	}
 
 	c, err := cache.NewEncryptedCacheWithKey[string, string](backend, cacheKey1)
 	test.CheckErr(err, "Unexpected err", t)

@@ -159,25 +159,31 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 	return aesgcm, nil
 }
 
-// newUnversioned builds an encryptor that writes and reads the unversioned
-// format, with the key derived from password.
-func newUnversioned[T any](password, salt []byte, iterations int, opts ...Option) (*EncryptorDecryptor[T], error) {
-	cfg := resolveOptions(opts...)
+// validateUnversioned checks everything New and NewWithPassword accept, in the
+// order the released constructors checked it, before any key material or
+// entropy is touched. Checks for options added later come last, so a released
+// configuration fails with the same error as before.
+func validateUnversioned(salt []byte, iterations int, cfg options) error {
 	if err := validateDerivationParameters(salt, iterations, cfg); err != nil {
-		return nil, err
+		return err
 	}
 	if err := validateLegacyNonces(cfg); err != nil {
-		return nil, err
+		return err
 	}
 	if cfg.unversionedKeyID != nil {
-		return nil, fmt.Errorf("%w: WithUnversionedKeyID applies only to NewWithKey and NewWithKeyring", ErrIncompatibleOptions)
+		return fmt.Errorf("%w: WithUnversionedKeyID applies only to NewWithKey and NewWithKeyring", ErrIncompatibleOptions)
 	}
 	if cfg.plaintextDecoder != nil {
 		// The unversioned format starts with a random nonce, so nothing tells
 		// it apart from a plaintext value.
-		return nil, fmt.Errorf("%w: WithPlaintextFallback requires the versioned envelope (NewWithKey or NewWithKeyring)", ErrIncompatibleOptions)
+		return fmt.Errorf("%w: WithPlaintextFallback requires the versioned envelope (NewWithKey or NewWithKeyring)", ErrIncompatibleOptions)
 	}
+	return nil
+}
 
+// newUnversioned builds an encryptor that writes and reads the unversioned
+// format, with the key derived from password. cfg must already be validated.
+func newUnversioned[T any](password, salt []byte, iterations int, cfg options) (*EncryptorDecryptor[T], error) {
 	aesgcm, err := newAEAD(pbkdf2.Key(password, salt, iterations, KeyLength, sha256.New))
 	if err != nil {
 		return nil, err
@@ -202,12 +208,17 @@ func newUnversioned[T any](password, salt []byte, iterations int, opts ...Option
 // Pass WithLegacyNonce only to read ciphertext written by pre-#18 go-generics;
 // see that option's documentation for the security implications.
 func New[T any](salt []byte, iterations int, opts ...Option) (*EncryptorDecryptor[T], error) {
+	cfg := resolveOptions(opts...)
+	if err := validateUnversioned(salt, iterations, cfg); err != nil {
+		return nil, err
+	}
+
 	password := make([]byte, 2048)
 	if _, err := io.ReadFull(rand.Reader, password); err != nil {
 		return nil, fmt.Errorf("error generating password: %w", err)
 	}
 
-	return newUnversioned[T](password, salt, iterations, opts...)
+	return newUnversioned[T](password, salt, iterations, cfg)
 }
 
 // NewWithPassword creates a new EncryptorDecryptor instance with a specified password. Use this if
@@ -215,16 +226,21 @@ func New[T any](salt []byte, iterations int, opts ...Option) (*EncryptorDecrypto
 // generated for each Encrypt call and prepended to the ciphertext.
 //
 // The key is derived with PBKDF2, so every process that must read the data needs the same password,
-// salt and iteration count. When the secret is already a high-entropy key, prefer NewWithKey or
-// NewWithKeyring: they skip PBKDF2, and their versioned envelope adds key rotation and associated
-// data, which this format cannot carry.
+// salt and iteration count. When the secret is already a high-entropy key, NewWithKey and
+// NewWithKeyring skip PBKDF2, and their versioned envelope adds key rotation and associated data,
+// which this format cannot carry. Switching an existing deployment to them changes what is written;
+// see NewWithKeyring and WithUnversionedKeyID for the rollout.
 //
 // Pass WithAllowLegacyParameters to bypass salt-length and iteration-count
 // validation; see that option's documentation for when it is appropriate.
 // Pass WithLegacyNonce only to read ciphertext written by pre-#18 go-generics;
 // see that option's documentation for the security implications.
 func NewWithPassword[T any](password, salt []byte, iterations int, opts ...Option) (*EncryptorDecryptor[T], error) {
-	return newUnversioned[T](password, salt, iterations, opts...)
+	cfg := resolveOptions(opts...)
+	if err := validateUnversioned(salt, iterations, cfg); err != nil {
+		return nil, err
+	}
+	return newUnversioned[T](password, salt, iterations, cfg)
 }
 
 // Deprecated: NewWithPasswordNonce is replaced by NewWithPassword. Nonces are now generated
@@ -238,45 +254,67 @@ func NewWithPasswordNonce[T any](password, _ /*nonce*/, salt []byte, iterations 
 	return NewWithPassword[T](password, salt, iterations, opts...)
 }
 
-// Encrypt encrypts value with no associated data. It is
-// EncryptWithAssociatedData(value, nil).
+// Encrypt encrypts value with no associated data.
 func (e *EncryptorDecryptor[T]) Encrypt(value T) ([]byte, error) {
-	return e.EncryptWithAssociatedData(value, nil)
+	return e.encrypt(value, nil)
 }
 
-// Decrypt decrypts ciphertext written with no associated data. It is
-// DecryptWithAssociatedData(ciphertext, nil).
+// Decrypt decrypts ciphertext written with no associated data.
 func (e *EncryptorDecryptor[T]) Decrypt(ciphertext []byte) (T, error) {
-	return e.DecryptWithAssociatedData(ciphertext, nil)
+	return e.decrypt(ciphertext, nil)
 }
 
-// EncryptWithAssociatedData encrypts value and binds the result to
+// EncryptWithAssociatedData encrypts value with e and binds the result to
 // associatedData: DecryptWithAssociatedData succeeds only when given the same
 // associatedData. Bind a ciphertext to where it is stored (for example its
 // storage key), so that bytes copied to another location fail to decrypt
 // instead of being accepted as that location's value. associatedData is
 // authenticated, not encrypted, and is not stored in the ciphertext.
 //
+// It is a function rather than a method so that the method set of
+// EncryptorDecryptor stays as released. With empty associatedData it is
+// e.Encrypt(value).
+//
 // Associated data needs the versioned envelope: an encryptor from New or
 // NewWithPassword returns ErrAssociatedDataUnsupported when associatedData is
 // not empty. An open-only keyring returns ErrNoActiveKey.
-func (e *EncryptorDecryptor[T]) EncryptWithAssociatedData(value T, associatedData []byte) ([]byte, error) {
-	if e.keys == nil && len(associatedData) > 0 {
-		return nil, ErrAssociatedDataUnsupported
-	}
-	if e.keys != nil && e.active == 0 {
-		return nil, ErrNoActiveKey
-	}
+func EncryptWithAssociatedData[T any](e *EncryptorDecryptor[T], value T, associatedData []byte) ([]byte, error) {
+	return e.encrypt(value, associatedData)
+}
 
+// DecryptWithAssociatedData decrypts ciphertext that EncryptWithAssociatedData
+// bound to associatedData. It fails with ErrAuthenticationFailed when
+// associatedData differs from the value used to encrypt, which is what a
+// ciphertext moved to another location looks like. With empty associatedData
+// it is e.Decrypt(ciphertext).
+//
+// Values in the unversioned format carry no associated data. A keyring
+// configured with WithUnversionedKeyID still opens them whatever
+// associatedData is given, so they are not bound until rewritten; an
+// encryptor from New or NewWithPassword returns ErrAssociatedDataUnsupported
+// when associatedData is not empty.
+func DecryptWithAssociatedData[T any](e *EncryptorDecryptor[T], ciphertext, associatedData []byte) (T, error) {
+	return e.decrypt(ciphertext, associatedData)
+}
+
+func (e *EncryptorDecryptor[T]) encrypt(value T, associatedData []byte) ([]byte, error) {
 	w := wrapper[T]{T: value}
 
+	// Serialize before touching e, as the released Encrypt did, so a value
+	// that cannot be serialized reports that error whatever e is.
 	plaintext, err := serialize.NewSerializer[wrapper[T]]().FromDynamicType(w).ToBytes()
 	if err != nil {
 		return nil, err
 	}
 
 	if e.keys != nil {
+		if e.active == 0 {
+			return nil, ErrNoActiveKey
+		}
 		return e.sealEnvelope(plaintext, associatedData)
+	}
+	if len(associatedData) > 0 {
+		return nil, ErrAssociatedDataUnsupported
 	}
 
 	if e.legacyNonce != nil {
@@ -293,17 +331,7 @@ func (e *EncryptorDecryptor[T]) EncryptWithAssociatedData(value T, associatedDat
 	return e.aesgcm.Seal(nonce, nonce, plaintext, nil), nil
 }
 
-// DecryptWithAssociatedData decrypts ciphertext that EncryptWithAssociatedData
-// bound to associatedData. It fails with ErrAuthenticationFailed when
-// associatedData differs from the value used to encrypt, which is what a
-// ciphertext moved to another location looks like.
-//
-// Values in the unversioned format carry no associated data. A keyring
-// configured with WithUnversionedKeyID still opens them whatever
-// associatedData is given, so they are not bound until rewritten; an
-// encryptor from New or NewWithPassword returns ErrAssociatedDataUnsupported
-// when associatedData is not empty.
-func (e *EncryptorDecryptor[T]) DecryptWithAssociatedData(ciphertext, associatedData []byte) (T, error) {
+func (e *EncryptorDecryptor[T]) decrypt(ciphertext, associatedData []byte) (T, error) {
 	var t T
 
 	if e.keys == nil && len(associatedData) > 0 {
@@ -339,17 +367,16 @@ func (e *EncryptorDecryptor[T]) DecryptWithAssociatedData(ciphertext, associated
 	w := wrapper[T]{T: t}
 
 	result, err := serialize.NewSerializer[wrapper[T]]().FromBytes(decryptedBytes).ToDynamicType(serialize.Reflect, w)
-	if err != nil {
-		return t, err
-	}
 
-	// Convert to wrapper[T]
+	// Convert to wrapper[T]. As released, a deserialization error is returned
+	// together with whatever value decoding produced (for example fields a
+	// custom GobDecode set before failing).
 	converted, ok := result.(wrapper[T])
 	if !ok {
 		return t, fmt.Errorf("error converting result to type T")
 	}
 
-	return converted.T, nil
+	return converted.T, err
 }
 
 // openUnversioned opens the unversioned format, [nonce|ciphertext|tag], and,

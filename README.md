@@ -490,10 +490,18 @@ For a shared or persistent backend, use a key from your secret store:
 c, err := cache.NewEncryptedCacheWithKey[string, Session](redisCache, key)
 ```
 
+> **Existing deployment?** Do not swap this in for `NewEncryptedCacheWithPassword`
+> on a backend that already holds values. It writes the versioned envelope, which
+> the password constructors and releases before v1.3.0 cannot read, and it reads
+> their values only when configured to. Migrate as described under
+> [Migrating to a keyring](#migrating-to-a-keyring) (pass the options with
+> `cache.WithEncryptionOptions`), and roll every reader out before any writer.
+
 The key and keyring constructors write the versioned envelope described under
 [Keys, rotation and associated data](#keys-rotation-and-associated-data), and
-bind each value to the key it is stored under (the backend's `StorageKey`,
-backend and operation prefixes included). Bytes copied from one key to
+bind each value to the key it is stored under (for `RedisCache` and
+`InMemoryCache` the exact key, backend and operation prefixes included; a
+custom backend can report its key by implementing `cache.StorageKeyer`). Bytes copied from one key to
 another fail to decrypt with `encryption.ErrAuthenticationFailed` instead of
 being returned as the other key's value. Because the backend prefix is part
 of the binding, changing it makes existing values unreadable; pass
@@ -901,7 +909,7 @@ replica.
 
 ### Example
 
-Encrypt with a raw key. If you are persisting the encrypted data, use this approach.
+Encrypt with a raw key. For new data that is persisted or shared between processes, use this approach.
 ```go
     type Foo struct {
         Name string
@@ -924,6 +932,13 @@ Encrypt with a raw key. If you are persisting the encrypted data, use this appro
         return err
     }
 ```
+
+> **Existing deployment?** `NewWithKey` is not a drop-in replacement for
+> `NewWithPassword` on data you already store. It writes the versioned envelope,
+> which `New`, `NewWithPassword` and releases before v1.3.0 cannot read, and it
+> reads data they wrote only with `DeriveKey` + `WithUnversionedKeyID`. Follow
+> [Migrating to a keyring](#migrating-to-a-keyring) and roll every reader out
+> before any writer.
 
 Encrypt with your own password. The same password, salt and iteration count are needed to decrypt.
 ```go
@@ -971,8 +986,8 @@ ed, err := encryption.NewWithKeyring[Token](encryption.Keyring{
 })
 
 // Bind the ciphertext to where it is stored.
-sealed, err := ed.EncryptWithAssociatedData(token, []byte(storageKey))
-token, err = ed.DecryptWithAssociatedData(sealed, []byte(storageKey))
+sealed, err := encryption.EncryptWithAssociatedData(ed, token, []byte(storageKey))
+token, err = encryption.DecryptWithAssociatedData(ed, sealed, []byte(storageKey))
 ```
 
 Refusals are distinct errors: `ErrAuthenticationFailed` (tampered, wrong key
@@ -992,9 +1007,10 @@ A keyring with `Active: 0` is open-only: it decrypts but `Encrypt` returns
 process writes with it.
 
 The unversioned format written by `New` and `NewWithPassword` has no version
-marker, so it cannot carry associated data: `EncryptWithAssociatedData` and
-`DecryptWithAssociatedData` with non-empty associated data return
-`ErrAssociatedDataUnsupported` there.
+marker, so it cannot carry associated data: `encryption.EncryptWithAssociatedData`
+and `encryption.DecryptWithAssociatedData` with non-empty associated data return
+`ErrAssociatedDataUnsupported` there. They are package functions rather than
+methods so that the method set of `EncryptorDecryptor` stays as released.
 
 #### Migrating to a keyring
 
